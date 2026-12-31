@@ -1249,9 +1249,11 @@ async def disease_detect(image_bytes: bytes, caption: str, farmer: dict) -> str:
             # टीप: फोटोवरून dose फक्त तेव्हा — पीक आपल्याला खात्रीने माहीत आहे (caption/एकच नोंदलेलं पीक)
             # आणि मॉडेलला स्वतःचा विश्वास "कमी" नाही. नाहीतर dose ओळी काढतो.
             _low = ("विश्वास: कमी" in d) or ("confidence: low" in d.lower())
-            if (not identified) or any(c not in _DISEASE_MAP for c in identified) or _low:
+            # dose फक्त शेतकऱ्याने फोटोसोबत पिकाचं नाव लिहिलं असेल तरच — नोंदलेल्या पिकावरून अंदाज नाही.
+            _named = _detect_crops(caption or "", [])
+            if (not _named) or any(c not in _DISEASE_MAP for c in identified) or _low:
                 d, _removed = strip_unverified_doses(d)
-                if _removed and not identified:
+                if _removed and not _named:
                     d += "\n\n📝 पीकाचं नाव लिहून फोटो पुन्हा पाठवा (उदा. फोटोसोबत 'कांदा' लिहा) — मग नेमका उपाय सांगतो."
             result = f"{d}\n\n📞 _कृषी हेल्पलाइन: 1800-180-1551 (मोफत)_"
             # Low confidence असेल तर specific re-take instructions जोड
