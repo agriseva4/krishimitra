@@ -1068,7 +1068,7 @@ async def farming_answer(question: str, farmer: dict, history: list = None, hint
         # (follow-up प्रश्न, "ते काम नाही झालं" सारखे मागच्या उत्तराचा संदर्भ घेणारे प्रश्न).
         _HISTORY_CHAR_CAP = 300
         if history:
-            for h in history[-4:]:
+            for h in history[-2:]:
                 if h.get("user_message") and h["user_message"] not in ["[IMAGE]", "[VOICE]"]:
                     messages.append({"role": "user", "content": h["user_message"][:_HISTORY_CHAR_CAP]})
                 if h.get("bot_response"):
@@ -1245,7 +1245,7 @@ async def disease_detect(image_bytes: bytes, caption: str, farmer: dict) -> str:
             # टीप: फोटोवरून dose फक्त तेव्हा — पीक आपल्याला खात्रीने माहीत आहे (caption/एकच नोंदलेलं पीक)
             # आणि मॉडेलला स्वतःचा विश्वास "कमी" नाही. नाहीतर dose ओळी काढतो.
             _low = ("विश्वास: कमी" in d) or ("confidence: low" in d.lower())
-            if (not identified) or _low:
+            if (not identified) or any(c not in _DISEASE_MAP for c in identified) or _low:
                 d, _removed = strip_unverified_doses(d)
                 if _removed and not identified:
                     d += "\n\n📝 पीकाचं नाव लिहून फोटो पुन्हा पाठवा (उदा. फोटोसोबत 'कांदा' लिहा) — मग नेमका उपाय सांगतो."
