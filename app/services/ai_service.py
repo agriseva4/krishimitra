@@ -10,6 +10,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 import httpx
 from app.config import GROQ_API_KEY, TAVILY_API_KEY, GEMINI_API_KEY
+from app.data.mpkv_2025 import mpkv_advice
 
 log = logging.getLogger(__name__)
 
@@ -995,6 +996,9 @@ def _build_tavily_query(question: str, farmer_crops: list) -> str:
     return question
 
 async def farming_answer(question: str, farmer: dict, history: list = None, hint: dict = None) -> str:
+    verified = mpkv_advice(question)
+    if verified:
+        return verified
     if not GEMINI_API_KEY and not GROQ_API_KEY:
         return "❌ सेवा सध्या उपलब्ध नाही. थोड्या वेळाने विचारा. 🙏"
     try:
