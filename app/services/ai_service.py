@@ -916,13 +916,15 @@ async def _groq_call(messages: list, max_tokens: int = 600) -> str:
 
 # ── Tavily Web Search (fallback when KNOWLEDGE dict has no answer) ─────────
 _WEB_SEARCH_TRIGGER_WORDS = [
-    "नवीन", "latest", "2024", "2025", "2026", "नुकताच", "आत्ता",
+    "नवीन", "latest", "2025", "2026", "2027", "नुकताच", "आत्ता",
     "new", "recent", "current", "ताजे", "अद्ययावत"
 ]
 
 # Tavily results cache — same crop/topic combo boarबार search करायची गरज नाही (in-memory,
 # server restart झाला की रिकामा होतो — पण अजूनही मोठ्या प्रमाणात duplicate searches वाचतात,
 # कारण बरेच शेतकरी सिझनल/सारख्याच समस्यांबद्दल विचारतात).
+_TRUSTED_DOMAINS = ("mpkv.ac.in,icar.gov.in,krishi.maharashtra.gov.in,vnmkv.ac.in,pdkv.ac.in,dbskkv.ac.in,"
+                    "farmer.gov.in,agricoop.gov.in,ncipm.gov.in,cibrc.gov.in,pmkisan.gov.in,pib.gov.in")
 _tavily_cache: dict = {}
 _TAVILY_CACHE_TTL = 43200  # 12 तास (सेकंदात)
 
@@ -946,20 +948,28 @@ async def _tavily_search(query: str) -> str:
     try:
         from tavily import TavilyClient
         client = TavilyClient(api_key=TAVILY_API_KEY)
-        search_query = f"{query} उपाय Maharashtra शेती मराठी"
+        search_query = f"{query} Maharashtra शेती"
         kwargs = {"query": search_query, "search_depth": "basic", "max_results": 3}
         # TAVILY_DOMAINS="icar.gov.in,mpkv.ac.in" असं Render env मध्ये दिलं तर फक्त त्याच भरवशाच्या
         # साइट्समधून माहिती येते (रिकामं ठेवलं तर पूर्वीसारखंच सगळीकडून).
-        _doms = [d.strip() for d in os.getenv("TAVILY_DOMAINS", "").split(",") if d.strip()]
+        # टीप: आता डिफॉल्टने फक्त सरकारी/कृषी विद्यापीठ साइट्स (random blog नाही). Render env मध्ये
+        # TAVILY_DOMAINS=off दिलं तर पूर्वीसारखं सगळ्या इंटरनेटवर शोधतो.
+        _env = os.getenv("TAVILY_DOMAINS", _TRUSTED_DOMAINS).strip()
+        _doms = [] if _env.lower() in ("off", "all", "*") else [d.strip() for d in _env.split(",") if d.strip()]
         if _doms:
             kwargs["include_domains"] = _doms
         result = client.search(**kwargs)
         items = result.get("results", [])
         if not items:
             return ""
+        # कमी relevance चे निकाल टाकतो, आणि फक्त २ घेतो (tokens वाचतात); स्रोत साइटचं नाव सोबत.
+        good = [i for i in items if (i.get("score") is None or i.get("score") >= 0.3)][:2]
+        if not good:
+            return ""
+        from urllib.parse import urlparse
         combined = "\n\n".join([
-            f"{item.get('title', '')}: {item.get('content', '')[:350]}"
-            for item in items[:3]
+            f"[{urlparse(i.get('url', '')).netloc}] {i.get('title', '')}: {i.get('content', '')[:300]}"
+            for i in good
         ])
         log.info(f"Tavily search success: {search_query[:50]}")
         _tavily_cache[cache_key] = (time.time(), combined)
