@@ -187,43 +187,90 @@ async def get_mandi_prices(district: str = "Pune", crop: str = None, crops: list
         for c in crop_names:
             hist = await get_mandi_history(c, district, 7)
             if hist:
+                hist = sorted(hist, key=lambda h: str(h.get("price_date", "")), reverse=True)
                 all_prices.extend([{
                     "commodity": h["commodity"], "market": h["market"],
                     "min_price": h["min_price"], "max_price": h["max_price"],
-                    "modal_price": h["modal_price"], "source": "saved"
+                    "modal_price": h["modal_price"], "source": "saved",
+                    "date": _parse_date(h.get("price_date"))
                 } for h in hist[:3]])
 
     if all_prices:
-        await _store(all_prices, district)
+        await _store([p for p in all_prices if p.get("source") == "live"], district)
         return _fmt(all_prices, today, display_district, used_default)
 
     return _fallback(today, display_district, district)
 
+# data.gov.in चे field names आवृत्तीनुसार बदलतात (min_price / Min_x0020_Price / Min Price) — सगळे चालतात.
+_DG_KEYS = {
+    "min":    ("min_price", "Min_Price", "Min_x0020_Price", "Min Price"),
+    "max":    ("max_price", "Max_Price", "Max_x0020_Price", "Max Price"),
+    "modal":  ("modal_price", "Modal_Price", "Modal_x0020_Price", "Modal Price"),
+    "market": ("market", "Market"),
+    "date":   ("arrival_date", "Arrival_Date", "Arrival Date"),
+}
+_DG_LOWER = True   # filter names lowercase (state) की Capital (State) — जे चाललं ते लक्षात ठेवतो
+
+def _g(rec: dict, key: str, default=None):
+    for k in _DG_KEYS[key]:
+        v = rec.get(k)
+        if v not in (None, ""):
+            return v
+    return default
+
+def _parse_date(s):
+    if not s:
+        return None
+    if hasattr(s, "year"):
+        return s
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%d-%b-%Y"):
+        try:
+            return datetime.strptime(str(s).strip()[:11], fmt).date()
+        except ValueError:
+            continue
+    return None
+
 @retry(stop=stop_after_attempt(2), wait=wait_fixed(1), retry=retry_if_exception_type(httpx.TimeoutException))
-async def _fetch_data_gov(commodity: str, district: str, market: str = None) -> list:
-    params = {
-        "api-key": DATA_GOV_API_KEY, "format": "json", "limit": "5",
-        "filters[State]": "Maharashtra", "filters[District]": district,
-        "filters[Commodity]": commodity,
-    }
-    if market: params["filters[Market]"] = market
+async def _dg_call(commodity: str, district: str, market, lower: bool) -> list:
+    f = (lambda n: f"filters[{n}]") if not lower else (lambda n: f"filters[{n.lower()}]")
+    params = {"api-key": DATA_GOV_API_KEY, "format": "json", "limit": "30",
+              f("State"): "Maharashtra", f("District"): district, f("Commodity"): commodity}
+    if market: params[f("Market")] = market
     async with httpx.AsyncClient(timeout=TO) as c:
         r = await c.get(DATA_GOV_URL, params=params)
         if r.status_code == 200:
-            results = []
-            for rec in r.json().get("records", [])[:4]:
-                try:
-                    results.append({
-                        "commodity": rec.get("Commodity", commodity),
-                        "market": rec.get("Market", market or district),
-                        "min_price": float(rec.get("Min Price", 0) or 0),
-                        "max_price": float(rec.get("Max Price", 0) or 0),
-                        "modal_price": float(rec.get("Modal Price", 0) or 0),
-                        "source": "live"
-                    })
-                except: continue
-            return results
+            return r.json().get("records", []) or []
     return []
+
+async def _fetch_data_gov(commodity: str, district: str, market: str = None) -> list:
+    """फक्त सर्वात ताज्या तारखेचे भाव देतो, आणि प्रत्येक भावासोबत त्याची खरी तारीख."""
+    global _DG_LOWER
+    recs = []
+    for lower in (_DG_LOWER, not _DG_LOWER):
+        recs = await _dg_call(commodity, district, market, lower)
+        if recs:
+            _DG_LOWER = lower
+            break
+    rows = []
+    for rec in recs:
+        try:
+            d = _parse_date(_g(rec, "date"))
+            modal = float(_g(rec, "modal", 0) or 0)
+            if not d or modal <= 0:
+                continue
+            rows.append({
+                "commodity": rec.get("commodity") or rec.get("Commodity") or commodity,
+                "market": _g(rec, "market", market or district),
+                "min_price": float(_g(rec, "min", 0) or 0),
+                "max_price": float(_g(rec, "max", 0) or 0),
+                "modal_price": modal, "date": d, "source": "live",
+            })
+        except (ValueError, TypeError):
+            continue
+    if not rows:
+        return []
+    latest = max(r["date"] for r in rows)
+    return [r for r in rows if r["date"] == latest][:3]
 
 @retry(stop=stop_after_attempt(2), wait=wait_fixed(1), retry=retry_if_exception_type(httpx.TimeoutException))
 async def _fetch_agmarknet(commodity: str, district: str, date_str: str, market: str = "All") -> list:
@@ -237,7 +284,12 @@ async def _fetch_agmarknet(commodity: str, district: str, date_str: str, market:
     }
     async with httpx.AsyncClient(timeout=TO) as c:
         r = await c.get(AGMARKNET_URL, params=params)
-        if r.status_code == 200: return _parse(r.text, commodity)
+        if r.status_code == 200:
+            rows = _parse(r.text, commodity)
+            d = _parse_date(date_str)
+            for x in rows:
+                x["date"] = d
+            return rows
     return []
 
 def _parse(html: str, commodity: str) -> list:
@@ -273,7 +325,7 @@ async def _store(prices: list, district: str):
             "min_price": p.get("min_price", 0),
             "max_price": p.get("max_price", 0),
             "modal_price": p.get("modal_price", 0),
-            "price_date": _today_ist().isoformat()
+            "price_date": (p.get("date") or _today_ist()).isoformat()
         } for p in prices]
         await store_mandi(records)
     except Exception as e:
@@ -321,26 +373,41 @@ async def get_trend_line(commodity: str, district: str = "Pune") -> str:
         log.warning(f"Trend line: {e}")
         return ""
 
+def _age_label(p: dict, today_d) -> str:
+    d = p.get("date")
+    if not d:
+        return "❓ तारीख माहीत नाही"
+    diff = (today_d - d).days
+    if diff <= 0:
+        return "✅ आजचे"
+    if diff == 1:
+        return "🕐 कालचे"
+    return f"⚠️ {d.strftime('%d-%m-%Y')} चे (जुने)"
+
 def _fmt(prices: list, date_str: str, district: str, used_default: bool = False) -> str:
-    lines = [f"📊 *{district} मंडई भाव — {date_str}*\n"]
+    today_d = _today_ist()
+    lines = [f"📊 *{district} मंडई भाव*\n"]
     seen = set()
+    stale = False
     for p in prices:
         key = f"{p['commodity']}_{p.get('market','')}"
         if key in seen: continue
         seen.add(key)
         emoji = CROP_EMOJI.get(p["commodity"], "🌾")
-        src = "✅ ताजे" if p.get("source") == "live" else "📦 जुने"
+        d = p.get("date")
+        if not d or (today_d - d).days > 1:
+            stale = True
         lines.append(
             f"{emoji} *{p['commodity']}* — {p.get('market', district)}\n"
             f"   किमान: ₹{p.get('min_price',0):.0f} | कमाल: ₹{p.get('max_price',0):.0f} | "
-            f"*मोडल भाव: ₹{p.get('modal_price',0):.0f}*/क्विंटल {src}\n"
+            f"*मोडल भाव: ₹{p.get('modal_price',0):.0f}*/क्विंटल {_age_label(p, today_d)}\n"
         )
     lines.append("━━━━━━━━━━━━")
+    if stale:
+        lines.append("⚠️ काही भाव जुन्या तारखेचे आहेत. विकण्यापूर्वी मंडईत किंवा आडत्याकडे खात्री करा.")
     if used_default:
-        # टीप: farmer ने पीक सांगितलेलं नव्हतं म्हणून हे काही सामान्य पिकांचे भाव आहेत —
-        # हे "तुमचंच पीक" असल्यासारखं वाटू नये म्हणून स्पष्ट सांगतो.
         lines.append("_(तुम्ही पीक सांगितलं नाही म्हणून काही सामान्य पिकांचे भाव दाखवले — तुमच्या पिकाचं नाव पाठवा, नेमका भाव सांगतो)_")
-    lines.append("_स्रोत: data.gov.in / Agmarknet_")
+    lines.append("_स्रोत: data.gov.in / Agmarknet (मंडईचा दैनिक अहवाल, दिवसातून एकदा अपडेट होतो)_")
     return "\n".join(lines)
 
 def _fallback(date_str: str, display: str, district: str) -> str:
